@@ -208,7 +208,6 @@ public class UserServiceImpl implements UserService {
     @Override
     public UserResponse changePassword(String username, ChangePasswordRequest request) {
         User user = findUserOrThrow(username);
-
         if (!passwordEncoder.matches(request.currentPassword(), user.getPassword())) {
             throw new BusinessException(
                     "Mật khẩu hiện tại không đúng",
