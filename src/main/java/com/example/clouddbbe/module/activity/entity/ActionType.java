@@ -16,6 +16,7 @@ public enum ActionType {
     UPDATE_DB,
     DELETE_DB,
     START_DB,
+    RESTART_DB,
     STOP_DB,
     BACKUP_DB,
     RESTORE_DB,
