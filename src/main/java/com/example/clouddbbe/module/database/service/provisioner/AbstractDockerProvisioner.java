@@ -10,11 +10,9 @@ import com.github.dockerjava.api.model.StreamType;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
-import org.springframework.util.FileSystemUtils;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -56,7 +54,7 @@ public abstract class AbstractDockerProvisioner implements DatabaseProvisioner {
                 return imageName;
             } catch (NotFoundException invalidTag) {
                 throw new BusinessException(
-                        "Không tìm thấy Docker image '" + imageName + "' trên Docker Hub",
+                        "Không tìm thấy Docker image '" + imageName + "'",
                         HttpStatus.BAD_REQUEST
                 );
             } catch (Exception e) {
@@ -69,8 +67,15 @@ public abstract class AbstractDockerProvisioner implements DatabaseProvisioner {
         }
     }
 
+    protected String createNamedVolume(String containerName) {
+        String volumeName = "vol_" + containerName;
+        dockerClient.createVolumeCmd().withName(volumeName).exec();
+        return volumeName;
+    }
+
     @Override
-    public void rollbackResources(String containerId, Path hostVolumePath) {
+    public void rollbackResources(String containerId, String volumeName) {
+        // Bắt buộc xóa container trước rồi mới xóa volume (tránh lỗi "volume is in use")
         if (containerId != null && !containerId.isBlank()) {
             try {
                 dockerClient.removeContainerCmd(containerId).withForce(true).exec();
@@ -79,12 +84,12 @@ public abstract class AbstractDockerProvisioner implements DatabaseProvisioner {
                 log.error("Không thể rollback container {}: {}", containerId, ex.getMessage());
             }
         }
-        if (hostVolumePath != null) {
+        if (volumeName != null && !volumeName.isBlank()) {
             try {
-                FileSystemUtils.deleteRecursively(hostVolumePath);
-                log.info("Đã rollback xóa thư mục volume: {}", hostVolumePath);
+                dockerClient.removeVolumeCmd(volumeName).exec();
+                log.info("Đã rollback xóa Docker volume: {}", volumeName);
             } catch (Exception ex) {
-                log.error("Không thể xóa thư mục volume {}: {}", hostVolumePath, ex.getMessage());
+                log.error("Không thể xóa Docker volume {}: {}", volumeName, ex.getMessage());
             }
         }
     }

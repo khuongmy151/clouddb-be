@@ -1,10 +1,8 @@
 package com.example.clouddbbe.module.database.service.provisioner;
 
-import java.nio.file.Path;
-
 public interface DatabaseProvisioner {
 
-    record StartedContainer(String containerId, Path hostVolumePath) {}
+    record StartedContainer(String containerId, String volumeName) {}
 
     boolean supports(String dbTypeName);
 
@@ -24,7 +22,7 @@ public interface DatabaseProvisioner {
             float ramGb
     );
 
-    void rollbackResources(String containerId, Path hostVolumePath);
+    void rollbackResources(String containerId, String volumeName);
 
-    void waitAndConfigureAsync(Integer dbId, String containerId, Path hostVolumePath, String rawPassword);
+    void waitAndConfigureAsync(Integer dbId, String containerId, String volumeName, String rawPassword);
 }

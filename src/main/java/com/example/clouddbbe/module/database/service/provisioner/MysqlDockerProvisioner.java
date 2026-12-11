@@ -15,9 +15,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.List;
 
 @Slf4j
@@ -26,9 +23,6 @@ public class MysqlDockerProvisioner extends AbstractDockerProvisioner {
 
     private final DatabaseRepository databaseRepository;
     private final ActivityLogService activityLogService;
-
-    @Value("${app.docker.volume-base-path}")
-    private String volumeBasePath;
 
     @Value("${app.mysql.root-password}")
     private String mysqlRootPassword;
@@ -75,10 +69,9 @@ public class MysqlDockerProvisioner extends AbstractDockerProvisioner {
             float ramGb
     ) {
         String containerId = null;
-        Path hostVolumePath = null;
+        String volumeName = null;
         try {
-            hostVolumePath = Paths.get(volumeBasePath, containerName).toAbsolutePath();
-            Files.createDirectories(hostVolumePath);
+            volumeName = createNamedVolume(containerName);
 
             ExposedPort containerPort = ExposedPort.tcp(internalPort);
             Ports portBindings = new Ports();
@@ -90,7 +83,7 @@ public class MysqlDockerProvisioner extends AbstractDockerProvisioner {
             HostConfig hostConfig = HostConfig.newHostConfig()
                     .withRestartPolicy(RestartPolicy.unlessStoppedRestart())
                     .withPortBindings(portBindings)
-                    .withBinds(new Bind(hostVolumePath.toString(), new Volume("/var/lib/mysql")))
+                    .withBinds(new Bind(volumeName, new Volume("/var/lib/mysql")))
                     .withNanoCPUs(nanoCpus)
                     .withMemory(memoryBytes);
 
@@ -110,10 +103,10 @@ public class MysqlDockerProvisioner extends AbstractDockerProvisioner {
             containerId = container.getId();
             dockerClient.startContainerCmd(containerId).exec();
 
-            return new StartedContainer(containerId, hostVolumePath);
+            return new StartedContainer(containerId, volumeName);
         } catch (Exception e) {
             log.error("Lỗi tạo/khởi chạy MySQL container {}: {}", containerName, e.getMessage(), e);
-            rollbackResources(containerId, hostVolumePath);
+            rollbackResources(containerId, volumeName);
             throw new BusinessException(
                     "Không thể khởi tạo Docker container MySQL: " + e.getMessage(),
                     HttpStatus.INTERNAL_SERVER_ERROR
@@ -123,10 +116,10 @@ public class MysqlDockerProvisioner extends AbstractDockerProvisioner {
 
     @Override
     @Async("dockerTaskExecutor")
-    public void waitAndConfigureAsync(Integer dbId, String containerId, Path hostVolumePath, String rawPassword) {
+    public void waitAndConfigureAsync(Integer dbId, String containerId, String volumeName, String rawPassword) {
         Database db = databaseRepository.findById(dbId).orElse(null);
         if (db == null) {
-            rollbackResources(containerId, hostVolumePath);
+            rollbackResources(containerId, volumeName);
             return;
         }
 
@@ -146,7 +139,7 @@ public class MysqlDockerProvisioner extends AbstractDockerProvisioner {
             log.info("Hoàn tất cấu hình MySQL container id={} cho dbId={}", containerId, dbId);
         } catch (Exception e) {
             log.error("Lỗi ở bước chờ/phân quyền MySQL (dbId={}): {}", dbId, e.getMessage(), e);
-            rollbackResources(containerId, hostVolumePath);
+            rollbackResources(containerId, volumeName);
 
             db.setStatus(DatabaseStatus.FAILED);
             db.setContainerId(null);

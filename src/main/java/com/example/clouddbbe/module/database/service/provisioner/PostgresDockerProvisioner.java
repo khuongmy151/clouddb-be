@@ -7,7 +7,9 @@ import com.example.clouddbbe.module.database.entity.Database;
 import com.example.clouddbbe.module.database.entity.DatabaseStatus;
 import com.example.clouddbbe.module.database.repository.DatabaseRepository;
 import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.CreateContainerResponse;
+import com.github.dockerjava.api.command.ExecCreateCmdResponse;
 import com.github.dockerjava.api.model.*;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -15,10 +17,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Service
@@ -26,9 +26,6 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
 
     private final DatabaseRepository databaseRepository;
     private final ActivityLogService activityLogService;
-
-    @Value("${app.docker.volume-base-path}")
-    private String volumeBasePath;
 
     @Value("${app.postgres.root-password}")
     private String postgresRootPassword;
@@ -53,7 +50,9 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
     public boolean supports(String dbTypeName) {
         if (dbTypeName == null) return false;
         String normalized = dbTypeName.trim().toLowerCase();
-        return normalized.equals("postgres") || normalized.equals("postgresql");
+        return normalized.equals("postgre")
+                || normalized.equals("postgres")
+                || normalized.equals("postgresql");
     }
 
     @Override
@@ -77,10 +76,9 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
             float ramGb
     ) {
         String containerId = null;
-        Path hostVolumePath = null;
+        String volumeName = null;
         try {
-            hostVolumePath = Paths.get(volumeBasePath, containerName).toAbsolutePath();
-            Files.createDirectories(hostVolumePath);
+            volumeName = createNamedVolume(containerName);
 
             ExposedPort containerPort = ExposedPort.tcp(internalPort);
             Ports portBindings = new Ports();
@@ -92,7 +90,7 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
             HostConfig hostConfig = HostConfig.newHostConfig()
                     .withRestartPolicy(RestartPolicy.unlessStoppedRestart())
                     .withPortBindings(portBindings)
-                    .withBinds(new Bind(hostVolumePath.toString(), new Volume("/var/lib/postgresql/data")))
+                    .withBinds(new Bind(volumeName, new Volume("/var/lib/postgresql/data")))
                     .withNanoCPUs(nanoCpus)
                     .withMemory(memoryBytes);
 
@@ -111,10 +109,10 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
             containerId = container.getId();
             dockerClient.startContainerCmd(containerId).exec();
 
-            return new StartedContainer(containerId, hostVolumePath);
+            return new StartedContainer(containerId, volumeName);
         } catch (Exception e) {
             log.error("Lỗi tạo/khởi chạy PostgreSQL container {}: {}", containerName, e.getMessage(), e);
-            rollbackResources(containerId, hostVolumePath);
+            rollbackResources(containerId, volumeName);
             throw new BusinessException(
                     "Không thể khởi tạo Docker container PostgreSQL: " + e.getMessage(),
                     HttpStatus.INTERNAL_SERVER_ERROR
@@ -124,15 +122,16 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
 
     @Override
     @Async("dockerTaskExecutor")
-    public void waitAndConfigureAsync(Integer dbId, String containerId, Path hostVolumePath, String rawPassword) {
+    public void waitAndConfigureAsync(Integer dbId, String containerId, String volumeName, String rawPassword) {
         Database db = databaseRepository.findById(dbId).orElse(null);
         if (db == null) {
-            rollbackResources(containerId, hostVolumePath);
+            rollbackResources(containerId, volumeName);
             return;
         }
 
         try {
             waitForPostgresReady(containerId, readyTimeoutSeconds);
+            fixLegacyTimezones(containerId);
             createUserAndGrantPrivileges(containerId, rawPassword);
 
             db.setStatus(DatabaseStatus.RUNNING);
@@ -147,7 +146,7 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
             log.info("Hoàn tất cấu hình PostgreSQL container id={} cho dbId={}", containerId, dbId);
         } catch (Exception e) {
             log.error("Lỗi ở bước chờ/phân quyền PostgreSQL (dbId={}): {}", dbId, e.getMessage(), e);
-            rollbackResources(containerId, hostVolumePath);
+            rollbackResources(containerId, volumeName);
 
             db.setStatus(DatabaseStatus.FAILED);
             db.setContainerId(null);
@@ -171,7 +170,6 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
             attempt++;
             assertContainerRunning(containerId, "PostgreSQL");
 
-            // Dùng -h 127.0.0.1 để chắc chắn server TCP thật đã mở (không phải server init tạm)
             ExecResult ready = execCommand(
                     containerId,
                     List.of("PGPASSWORD=" + postgresRootPassword),
@@ -198,6 +196,33 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
         throw new IllegalStateException("Quá thời gian chờ PostgreSQL sẵn sàng (" + timeoutSeconds + "s)");
     }
 
+    private void fixLegacyTimezones(String containerId) {
+        try {
+            String script = """
+                    for dir in /usr/share/zoneinfo /usr/local/share/postgresql/timezone; do
+                      if [ -f "$dir/Asia/Ho_Chi_Minh" ] && [ ! -e "$dir/Asia/Saigon" ]; then
+                        ln -sf "$dir/Asia/Ho_Chi_Minh" "$dir/Asia/Saigon"
+                      fi
+                    done
+                    """;
+
+            ExecCreateCmdResponse exec = dockerClient.execCreateCmd(containerId)
+                    .withUser("root")
+                    .withAttachStdout(true)
+                    .withAttachStderr(true)
+                    .withCmd("sh", "-c", script)
+                    .exec();
+
+            dockerClient.execStartCmd(exec.getId())
+                    .exec(new ResultCallback.Adapter<Frame>() {})
+                    .awaitCompletion(10, TimeUnit.SECONDS);
+
+            log.info("Đã cấu hình tương thích timezone Asia/Saigon cho container {}", containerId);
+        } catch (Exception e) {
+            log.warn("Không thể tạo symlink timezone Asia/Saigon cho container {}: {}", containerId, e.getMessage());
+        }
+    }
+
     private void createUserAndGrantPrivileges(String containerId, String rawPassword) throws Exception {
         String escapedPassword = rawPassword.replace("'", "''");
         String safeUser = postgresDefaultUser.replace("\"", "\"\"");
@@ -213,6 +238,7 @@ public class PostgresDockerProvisioner extends AbstractDockerProvisioner {
                     NOREPLICATION
                     NOBYPASSRLS;
 
+                GRANT CREATE ON TABLESPACE pg_default TO "%1$s";
                 ALTER DATABASE defaultdb OWNER TO "%1$s";
                 ALTER SCHEMA public OWNER TO "%1$s";
                 REVOKE ALL ON DATABASE defaultdb FROM PUBLIC;

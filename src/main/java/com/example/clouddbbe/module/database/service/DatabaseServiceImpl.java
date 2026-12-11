@@ -120,7 +120,7 @@ public class DatabaseServiceImpl implements DatabaseService {
             savedDb = databaseRepository.save(db);
         } catch (Exception e) {
             if (startedContainer != null) {
-                provisioner.rollbackResources(startedContainer.containerId(), startedContainer.hostVolumePath());
+                provisioner.rollbackResources(startedContainer.containerId(), startedContainer.volumeName());
             }
             throw e;
         } finally {
@@ -131,7 +131,7 @@ public class DatabaseServiceImpl implements DatabaseService {
         provisioner.waitAndConfigureAsync(
                 savedDb.getId(),
                 startedContainer.containerId(),
-                startedContainer.hostVolumePath(),
+                startedContainer.volumeName(),
                 rawPassword
         );
 
