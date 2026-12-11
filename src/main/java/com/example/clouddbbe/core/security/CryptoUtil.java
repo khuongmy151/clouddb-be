@@ -10,7 +10,10 @@ import javax.crypto.spec.SecretKeySpec;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.List;
 
 @Component
 public class CryptoUtil {
@@ -69,9 +72,30 @@ public class CryptoUtil {
     }
 
     public String generateRandomPassword(int length) {
-        StringBuilder sb = new StringBuilder(length);
-        for (int i = 0; i < length; i++) {
-            sb.append(PASSWORD_CHARS.charAt(secureRandom.nextInt(PASSWORD_CHARS.length())));
+        String upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        String lower = "abcdefghijklmnopqrstuvwxyz";
+        String digits = "0123456789";
+        String special = "@#%^&*-_=+";
+        String all = upper + lower + digits + special;
+
+        int finalLength = Math.max(length, 12);
+        SecureRandom random = new SecureRandom();
+        List<Character> chars = new ArrayList<>(finalLength);
+
+        // Đảm bảo luôn có ít nhất 1 ký tự thuộc mỗi nhóm
+        chars.add(upper.charAt(random.nextInt(upper.length())));
+        chars.add(lower.charAt(random.nextInt(lower.length())));
+        chars.add(digits.charAt(random.nextInt(digits.length())));
+        chars.add(special.charAt(random.nextInt(special.length())));
+
+        for (int i = 4; i < finalLength; i++) {
+            chars.add(all.charAt(random.nextInt(all.length())));
+        }
+        Collections.shuffle(chars, random);
+
+        StringBuilder sb = new StringBuilder(finalLength);
+        for (char c : chars) {
+            sb.append(c);
         }
         return sb.toString();
     }
