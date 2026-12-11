@@ -82,8 +82,7 @@ public class SecurityConfig {
                         .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                         .requestMatchers(
                                 "/auth/login",
-                                "/auth/register",
-                                "/api/**"
+                                "/auth/register"
                         ).permitAll()
                         .anyRequest().authenticated()
                 )
