@@ -9,6 +9,11 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
+import com.example.clouddbbe.core.response.PaginationResponse;
+import com.example.clouddbbe.module.database.dto.AdminDatabaseResponse;
+import com.example.clouddbbe.module.database.dto.AdminDatabaseSummaryResponse;
+import com.example.clouddbbe.module.database.entity.DatabaseStatus;
+import org.springframework.security.access.prepost.PreAuthorize;
 
 import java.util.List;
 
@@ -69,5 +74,29 @@ public class DatabaseController {
     @GetMapping
     public ResponseEntity<List<DatabaseResponse>> getMyDatabases(Authentication authentication) {
         return ResponseEntity.ok(databaseService.getMyDatabases(authentication.getName()));
+    }
+
+    // 7. [ADMIN] Danh sách toàn bộ database trên hệ thống (lọc + sort + phân trang)
+    @PreAuthorize("hasRole('ADMIN')")
+    @GetMapping("/admin")
+    public ResponseEntity<PaginationResponse<AdminDatabaseResponse>> getAllDatabasesForAdmin(
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) DatabaseStatus status,
+            @RequestParam(required = false) Integer idTypeDB,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size,
+            @RequestParam(defaultValue = "createdAt") String sortBy,
+            @RequestParam(defaultValue = "desc") String sortDir
+    ) {
+        return ResponseEntity.ok(
+                databaseService.getAllDatabasesForAdmin(keyword, status, idTypeDB, page, size, sortBy, sortDir)
+        );
+    }
+
+    // 8. [ADMIN] Thống kê nhanh số lượng database theo trạng thái
+    @PreAuthorize("hasRole('ADMIN')")
+    @GetMapping("/admin/summary")
+    public ResponseEntity<AdminDatabaseSummaryResponse> getAdminDatabaseSummary() {
+        return ResponseEntity.ok(databaseService.getAdminDatabaseSummary());
     }
 }

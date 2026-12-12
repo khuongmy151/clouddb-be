@@ -25,6 +25,12 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import com.example.clouddbbe.core.response.PaginationResponse;
+import com.example.clouddbbe.module.database.dto.AdminDatabaseResponse;
+import com.example.clouddbbe.module.database.dto.AdminDatabaseSummaryResponse;
+import com.example.clouddbbe.module.database.repository.AdminDatabaseProjection;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 
 import java.util.List;
 import java.util.UUID;
@@ -230,6 +236,53 @@ public class DatabaseServiceImpl implements DatabaseService {
                 .toList();
     }
 
+    @Override
+    @Transactional(readOnly = true)
+    public PaginationResponse<AdminDatabaseResponse> getAllDatabasesForAdmin(
+            String keyword,
+            DatabaseStatus status,
+            Integer idTypeDB,
+            int page,
+            int size,
+            String sortBy,
+            String sortDir
+    ) {
+        String safeKeyword = (keyword != null && !keyword.isBlank()) ? keyword.trim() : null;
+        String safeStatus = (status != null) ? status.name() : null;
+
+        String validSortBy = switch (sortBy == null ? "" : sortBy) {
+            case "cpuUsage", "ramUsage", "storageUsage", "createdAt" -> sortBy;
+            default -> "createdAt";
+        };
+        String validSortDir = "asc".equalsIgnoreCase(sortDir) ? "asc" : "desc";
+
+        Page<AdminDatabaseResponse> resultPage = databaseRepository
+                .findAllForAdmin(
+                        safeKeyword,
+                        safeStatus,
+                        idTypeDB,
+                        validSortBy,
+                        validSortDir,
+                        PageRequest.of(Math.max(page, 0), Math.min(Math.max(size, 1), 100))
+                )
+                .map(this::mapToAdminResponse);
+
+        return PaginationResponse.of(resultPage);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public AdminDatabaseSummaryResponse getAdminDatabaseSummary() {
+        return AdminDatabaseSummaryResponse.builder()
+                .total(databaseRepository.countByDeletedAtIsNull())
+                .running(databaseRepository.countByStatusAndDeletedAtIsNull(DatabaseStatus.RUNNING))
+                .stopped(databaseRepository.countByStatusAndDeletedAtIsNull(DatabaseStatus.STOPPED))
+                .creating(databaseRepository.countByStatusAndDeletedAtIsNull(DatabaseStatus.CREATING))
+                .failed(databaseRepository.countByStatusAndDeletedAtIsNull(DatabaseStatus.FAILED))
+                .build();
+    }
+
+
     // ==================== HELPER METHODS ====================
 
     private User getActiveUser(String username) {
@@ -283,6 +336,42 @@ public class DatabaseServiceImpl implements DatabaseService {
                 .storage(db.getStorage())
                 .status(db.getStatus())
                 .createdAt(db.getCreatedAt())
+                .build();
+    }
+
+    private AdminDatabaseResponse mapToAdminResponse(AdminDatabaseProjection p) {
+        DatabaseStatus status = DatabaseStatus.valueOf(p.getStatus());
+        boolean isStoppedOrFailed = status == DatabaseStatus.STOPPED || status == DatabaseStatus.FAILED;
+
+        Float cpuUsage = isStoppedOrFailed ? Float.valueOf(0f) : p.getCpuUsage();
+        Float ramUsage = isStoppedOrFailed ? Float.valueOf(0f) : p.getRamUsage();
+
+        Float storagePercent = null;
+        if (p.getStorageLimit() != null && p.getStorageLimit() > 0) {
+            float used = p.getUsedStorage() != null ? p.getUsedStorage() : 0f;
+            storagePercent = Math.round((used / p.getStorageLimit()) * 1000f) / 10f;
+        }
+
+        return AdminDatabaseResponse.builder()
+                .id(p.getId())
+                .name(p.getName())
+                .idTypeDB(p.getIdTypeDB())
+                .engineName(p.getEngineName())
+                .version(p.getVersion())
+                .idUser(p.getIdUser())
+                .ownerUsername(p.getOwnerUsername())
+                .ownerFullname(p.getOwnerFullname())
+                .ownerEmail(p.getOwnerEmail())
+                .status(status)
+                .cpuLimit(p.getCpuLimit())
+                .ramLimit(p.getRamLimit())
+                .storageLimit(p.getStorageLimit())
+                .usedStorage(p.getUsedStorage())
+                .cpuUsage(cpuUsage)
+                .ramUsage(ramUsage)
+                .storageUsagePercent(storagePercent)
+                .metricsUpdatedAt(p.getMetricsUpdatedAt())
+                .createdAt(p.getCreatedAt())
                 .build();
     }
 }
