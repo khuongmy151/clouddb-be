@@ -1,20 +1,26 @@
 package com.example.clouddbbe.module.database.controller;
 
-import com.example.clouddbbe.module.database.dto.CreateDatabaseRequest;
-import com.example.clouddbbe.module.database.dto.DatabaseResponse;
-import com.example.clouddbbe.module.database.service.DatabaseService;
-import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.security.core.Authentication;
-import org.springframework.web.bind.annotation.*;
 import com.example.clouddbbe.core.response.PaginationResponse;
 import com.example.clouddbbe.module.database.dto.AdminDatabaseResponse;
 import com.example.clouddbbe.module.database.dto.AdminDatabaseSummaryResponse;
+import com.example.clouddbbe.module.database.dto.CreateDatabaseRequest;
+import com.example.clouddbbe.module.database.dto.DatabaseResponse;
 import com.example.clouddbbe.module.database.entity.DatabaseStatus;
+import com.example.clouddbbe.module.database.service.DatabaseLogService;
+import com.example.clouddbbe.module.database.service.DatabaseService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 @RestController
@@ -23,8 +29,9 @@ import java.util.List;
 public class DatabaseController {
 
     private final DatabaseService databaseService;
+    private final DatabaseLogService databaseLogService;
 
-    // 1. Dựng (khởi tạo) database (MySQL / PostgreSQL) - trả về 202 ACCEPTED
+    // 1. Dựng (khởi tạo) database - trả về 202 ACCEPTED
     @PostMapping
     public ResponseEntity<DatabaseResponse> createDatabase(
             Authentication authentication,
@@ -61,7 +68,7 @@ public class DatabaseController {
         return ResponseEntity.ok(databaseService.restartDatabase(authentication.getName(), id));
     }
 
-    // 5. Xem chi tiết & trạng thái (dùng cho Frontend poll CREATING -> RUNNING và lấy password đã giải mã)
+    // 5. Xem chi tiết & trạng thái
     @GetMapping("/{id}")
     public ResponseEntity<DatabaseResponse> getDatabaseDetail(
             Authentication authentication,
@@ -76,7 +83,47 @@ public class DatabaseController {
         return ResponseEntity.ok(databaseService.getMyDatabases(authentication.getName()));
     }
 
-    // 7. [ADMIN] Danh sách toàn bộ database trên hệ thống (lọc + sort + phân trang)
+    // 6b. Xóa database (gỡ Docker container, Named Volume và xóa mềm bản ghi)
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> deleteDatabase(
+            Authentication authentication,
+            @PathVariable Integer id
+    ) {
+        databaseService.deleteDatabase(authentication.getName(), id);
+        return ResponseEntity.noContent().build();
+    }
+
+    // 6c. Stream log container realtime qua SSE (mặc định 200 dòng gần nhất)
+    @GetMapping(value = "/{id}/logs/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamDatabaseLogs(
+            Authentication authentication,
+            @PathVariable Integer id,
+            @RequestParam(defaultValue = "200") int tail
+    ) {
+        return databaseLogService.streamLogs(authentication.getName(), id, tail);
+    }
+
+    // 6d. Tải file log container (tối đa 2.000 dòng gần nhất)
+    @GetMapping("/{id}/logs/download")
+    public ResponseEntity<byte[]> downloadDatabaseLogs(
+            Authentication authentication,
+            @PathVariable Integer id,
+            @RequestParam(defaultValue = "2000") int tail
+    ) {
+        DatabaseLogService.DownloadLogResult result =
+                databaseLogService.downloadLogs(authentication.getName(), id, tail);
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(new MediaType("text", "plain", StandardCharsets.UTF_8));
+        headers.setContentDisposition(
+                ContentDisposition.attachment()
+                        .filename(result.filename(), StandardCharsets.UTF_8)
+                        .build()
+        );
+        return ResponseEntity.ok().headers(headers).body(result.content());
+    }
+
+    // 7. [ADMIN] Danh sách toàn bộ database trên hệ thống
     @PreAuthorize("hasRole('ADMIN')")
     @GetMapping("/admin")
     public ResponseEntity<PaginationResponse<AdminDatabaseResponse>> getAllDatabasesForAdmin(
@@ -98,15 +145,5 @@ public class DatabaseController {
     @GetMapping("/admin/summary")
     public ResponseEntity<AdminDatabaseSummaryResponse> getAdminDatabaseSummary() {
         return ResponseEntity.ok(databaseService.getAdminDatabaseSummary());
-    }
-
-    // 6b. Xóa database (gỡ Docker container, Named Volume và xóa mềm bản ghi)
-    @DeleteMapping("/{id}")
-    public ResponseEntity<Void> deleteDatabase(
-            Authentication authentication,
-            @PathVariable Integer id
-    ) {
-        databaseService.deleteDatabase(authentication.getName(), id);
-        return ResponseEntity.noContent().build();
     }
 }
