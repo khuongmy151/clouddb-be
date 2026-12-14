@@ -130,4 +130,8 @@ public interface DatabaseRepository extends JpaRepository<Database, Integer> {
             @Param("sortDir") String sortDir,
             Pageable pageable
     );
+
+    List<Database> findByIdTypeDBAndStatusAndDeletedAtIsNull(Integer idTypeDB, DatabaseStatus status);
+
+    List<Database> findByIdTypeDBAndDeletedAtIsNull(Integer idTypeDB);
 }

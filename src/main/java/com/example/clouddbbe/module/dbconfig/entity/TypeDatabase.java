@@ -3,7 +3,9 @@ package com.example.clouddbbe.module.dbconfig.entity;
 import jakarta.persistence.*;
 import lombok.*;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 
 @Entity
 @Table(name = "type_database",
@@ -31,6 +33,15 @@ public class TypeDatabase {
 
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
+
+    @Column(name = "backup_time", nullable = false)
+    private LocalTime backupTime = LocalTime.of(2, 0);
+
+    @Column(name = "retention_days", nullable = false)
+    private Integer retentionDays = 7;
+
+    @Column(name = "last_backup_date")
+    private LocalDate lastBackupDate;
 
     @PrePersist
     protected void onCreate() {

@@ -3,9 +3,11 @@ package com.example.clouddbbe;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.scheduling.annotation.EnableAsync;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 
-@EnableAsync // <-- Bắt buộc phải có để @Async hoạt động
+@EnableAsync
+@EnableScheduling
 @SpringBootApplication
 public class ClouddbBeApplication {
 
