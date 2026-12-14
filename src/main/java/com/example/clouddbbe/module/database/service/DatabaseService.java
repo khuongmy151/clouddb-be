@@ -34,4 +34,6 @@ public interface DatabaseService {
     );
 
     AdminDatabaseSummaryResponse getAdminDatabaseSummary();
+
+    void deleteDatabase(String currentUsername, Integer databaseId);
 }

@@ -99,4 +99,14 @@ public class DatabaseController {
     public ResponseEntity<AdminDatabaseSummaryResponse> getAdminDatabaseSummary() {
         return ResponseEntity.ok(databaseService.getAdminDatabaseSummary());
     }
+
+    // 6b. Xóa database (gỡ Docker container, Named Volume và xóa mềm bản ghi)
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> deleteDatabase(
+            Authentication authentication,
+            @PathVariable Integer id
+    ) {
+        databaseService.deleteDatabase(authentication.getName(), id);
+        return ResponseEntity.noContent().build();
+    }
 }

@@ -1,13 +1,17 @@
 package com.example.clouddbbe.module.database.service;
 
 import com.example.clouddbbe.core.exception.BusinessException;
+import com.example.clouddbbe.core.response.PaginationResponse;
 import com.example.clouddbbe.core.security.CryptoUtil;
 import com.example.clouddbbe.module.activity.entity.ActionType;
 import com.example.clouddbbe.module.activity.service.ActivityLogService;
+import com.example.clouddbbe.module.database.dto.AdminDatabaseResponse;
+import com.example.clouddbbe.module.database.dto.AdminDatabaseSummaryResponse;
 import com.example.clouddbbe.module.database.dto.CreateDatabaseRequest;
 import com.example.clouddbbe.module.database.dto.DatabaseResponse;
 import com.example.clouddbbe.module.database.entity.Database;
 import com.example.clouddbbe.module.database.entity.DatabaseStatus;
+import com.example.clouddbbe.module.database.repository.AdminDatabaseProjection;
 import com.example.clouddbbe.module.database.repository.DatabaseRepository;
 import com.example.clouddbbe.module.database.service.provisioner.DatabaseProvisioner;
 import com.example.clouddbbe.module.dbconfig.entity.OptionDatabase;
@@ -20,21 +24,23 @@ import com.example.clouddbbe.module.user.entity.Role;
 import com.example.clouddbbe.module.user.entity.User;
 import com.example.clouddbbe.module.user.repository.UserRepository;
 import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.command.InspectContainerResponse;
+import com.github.dockerjava.api.exception.NotFoundException;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import com.example.clouddbbe.core.response.PaginationResponse;
-import com.example.clouddbbe.module.database.dto.AdminDatabaseResponse;
-import com.example.clouddbbe.module.database.dto.AdminDatabaseSummaryResponse;
-import com.example.clouddbbe.module.database.repository.AdminDatabaseProjection;
-import org.springframework.data.domain.Page;
-import org.springframework.data.domain.PageRequest;
 
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class DatabaseServiceImpl implements DatabaseService {
@@ -219,6 +225,40 @@ public class DatabaseServiceImpl implements DatabaseService {
     }
 
     @Override
+    @Transactional
+    public void deleteDatabase(String currentUsername, Integer databaseId) {
+        User user = getActiveUser(currentUsername);
+        Database db = getAuthorizedDatabase(user, databaseId);
+
+        if (db.getStatus() == DatabaseStatus.CREATING) {
+            throw new BusinessException(
+                    "Database đang trong quá trình khởi tạo, vui lòng chờ hoàn tất trước khi xóa",
+                    HttpStatus.CONFLICT
+            );
+        }
+
+        // Gỡ Docker container và Named Volume (bỏ qua nếu DB ở trạng thái FAILED và đã rollback)
+        if (db.getContainerId() != null && !db.getContainerId().isBlank()) {
+            removeContainerAndVolumes(db.getContainerId());
+        }
+
+        // Xóa mềm bản ghi (tự động giải phóng port vì findAllActivePorts lọc deletedAt IS NULL)
+        if (db.getStatus() == DatabaseStatus.RUNNING) {
+            db.setStatus(DatabaseStatus.STOPPED);
+        }
+        db.setContainerId(null);
+        db.setDeletedAt(LocalDateTime.now());
+        databaseRepository.save(db);
+
+        activityLogService.logTargetDb(
+                user.getId(),
+                db.getId(),
+                ActionType.DELETE_DB,
+                "Đã xóa database " + db.getName()
+        );
+    }
+
+    @Override
     @Transactional(readOnly = true)
     public DatabaseResponse getDatabaseDetail(String currentUsername, Integer databaseId) {
         User user = getActiveUser(currentUsername);
@@ -282,7 +322,6 @@ public class DatabaseServiceImpl implements DatabaseService {
                 .build();
     }
 
-
     // ==================== HELPER METHODS ====================
 
     private User getActiveUser(String username) {
@@ -308,6 +347,62 @@ public class DatabaseServiceImpl implements DatabaseService {
         }
         if (db.getStatus() == DatabaseStatus.FAILED || db.getContainerId() == null) {
             throw new BusinessException("Database khởi tạo lỗi hoặc không có container hợp lệ", HttpStatus.BAD_REQUEST);
+        }
+    }
+
+    private void removeContainerAndVolumes(String containerId) {
+        List<String> namedVolumes = new ArrayList<>();
+
+        // 1. Inspect container trước khi xóa để lấy chính xác tên Named Volume (vol_<containerName>)
+        try {
+            InspectContainerResponse inspect = dockerClient.inspectContainerCmd(containerId).exec();
+            if (inspect.getMounts() != null) {
+                for (InspectContainerResponse.Mount mount : inspect.getMounts()) {
+                    if (mount.getName() != null && !mount.getName().isBlank()) {
+                        namedVolumes.add(mount.getName());
+                    }
+                }
+            }
+        } catch (NotFoundException e) {
+            // Container đã bị xóa thủ công trước đó -> vẫn tiếp tục xóa mềm trong DB để tránh kẹt bản ghi
+            log.warn("Container {} không còn tồn tại trên Docker Engine, bỏ qua bước gỡ container", containerId);
+            return;
+        } catch (Exception e) {
+            log.error("Không thể kiểm tra container {} trên Docker Engine: {}", containerId, e.getMessage());
+            throw new BusinessException(
+                    "Không thể kết nối tới Docker Engine để xóa container. Vui lòng thử lại sau.",
+                    HttpStatus.SERVICE_UNAVAILABLE
+            );
+        }
+
+        // 2. Xóa ép container trước để giải phóng lock trên volume
+        try {
+            dockerClient.removeContainerCmd(containerId)
+                    .withForce(true)
+                    .withRemoveVolumes(true)
+                    .exec();
+            log.info("Đã xóa Docker container: {}", containerId);
+        } catch (NotFoundException e) {
+            log.warn("Container {} đã biến mất trước khi gọi remove", containerId);
+        } catch (Exception e) {
+            log.error("Lỗi khi xóa container {}: {}", containerId, e.getMessage(), e);
+            throw new BusinessException(
+                    "Không thể xóa Docker container: " + e.getMessage(),
+                    HttpStatus.INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // 3. Xóa các Named Volume gắn với container (removeVolumes(true) ở trên chỉ xóa anonymous volume)
+        for (String volumeName : namedVolumes) {
+            try {
+                dockerClient.removeVolumeCmd(volumeName).exec();
+                log.info("Đã xóa Docker Named Volume: {}", volumeName);
+            } catch (NotFoundException e) {
+                log.warn("Volume {} không còn tồn tại, bỏ qua", volumeName);
+            } catch (Exception e) {
+                // Container đã xóa xong nên chỉ log cảnh báo, không rollback transaction DB
+                log.error("Không thể xóa Docker volume {}: {}", volumeName, e.getMessage());
+            }
         }
     }
 
