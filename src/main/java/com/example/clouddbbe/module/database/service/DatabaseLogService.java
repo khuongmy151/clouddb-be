@@ -16,8 +16,9 @@ import com.github.dockerjava.api.command.InspectContainerResponse;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.StreamType;
-import lombok.RequiredArgsConstructor;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -27,6 +28,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -34,20 +38,48 @@ import java.util.function.Consumer;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class DatabaseLogService {
 
     private static final int MAX_LIVE_TAIL = 200;
     private static final int MAX_DOWNLOAD_TAIL = 2000;
     private static final int MAX_SINGLE_LINE_BUFFER = 64 * 1024;
-    private static final long SSE_TIMEOUT_MS = 15 * 60 * 1000L; // 15 phút
+    private static final long HEARTBEAT_INTERVAL_SECONDS = 25L;
+    private static final long SSE_MAX_DURATION_MS = 2L * 60 * 60 * 1000; // Trần an toàn 2 giờ
     private static final DateTimeFormatter FILE_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss");
 
     private final DatabaseRepository databaseRepository;
     private final UserRepository userRepository;
     private final TypeDatabaseRepository typeDatabaseRepository;
     private final DockerClient dockerClient;
+    private final DockerClient dockerStreamClient;
     private final DatabaseLogNormalizer logNormalizer;
+
+    private final ScheduledExecutorService heartbeatScheduler = Executors.newScheduledThreadPool(2, runnable -> {
+        Thread thread = new Thread(runnable, "db-log-sse-heartbeat");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    public DatabaseLogService(
+            DatabaseRepository databaseRepository,
+            UserRepository userRepository,
+            TypeDatabaseRepository typeDatabaseRepository,
+            DockerClient dockerClient,
+            @Qualifier("dockerStreamClient") DockerClient dockerStreamClient,
+            DatabaseLogNormalizer logNormalizer
+    ) {
+        this.databaseRepository = databaseRepository;
+        this.userRepository = userRepository;
+        this.typeDatabaseRepository = typeDatabaseRepository;
+        this.dockerClient = dockerClient;
+        this.dockerStreamClient = dockerStreamClient;
+        this.logNormalizer = logNormalizer;
+    }
+
+    @PreDestroy
+    public void shutdownScheduler() {
+        heartbeatScheduler.shutdownNow();
+    }
 
     public record DownloadLogResult(String filename, byte[] content) {}
 
@@ -60,14 +92,19 @@ public class DatabaseLogService {
         boolean containerRunning = inspect.getState() != null
                 && Boolean.TRUE.equals(inspect.getState().getRunning());
 
-        SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
+        SseEmitter emitter = new SseEmitter(SSE_MAX_DURATION_MS);
         Object sendLock = new Object();
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicReference<ResultCallback.Adapter<Frame>> callbackRef = new AtomicReference<>();
+        AtomicReference<ScheduledFuture<?>> heartbeatRef = new AtomicReference<>();
 
         Runnable cleanup = () -> {
             if (closed.compareAndSet(false, true)) {
-                ResultCallback.Adapter<Frame> cb = callbackRef.get();
+                ScheduledFuture<?> hb = heartbeatRef.getAndSet(null);
+                if (hb != null) {
+                    hb.cancel(false);
+                }
+                ResultCallback.Adapter<Frame> cb = callbackRef.getAndSet(null);
                 if (cb != null) {
                     try {
                         cb.close();
@@ -102,6 +139,17 @@ public class DatabaseLogService {
                         "tail", safeTail
                 )
         );
+
+        // Heartbeat ngầm (SSE comment) mỗi 25s giữ kết nối khi DB rảnh và phát hiện sớm client đã đóng
+        if (containerRunning) {
+            ScheduledFuture<?> hbFuture = heartbeatScheduler.scheduleAtFixedRate(
+                    () -> sendHeartbeatSafely(emitter, sendLock, closed, cleanup),
+                    HEARTBEAT_INTERVAL_SECONDS,
+                    HEARTBEAT_INTERVAL_SECONDS,
+                    TimeUnit.SECONDS
+            );
+            heartbeatRef.set(hbFuture);
+        }
 
         StringBuilder stdoutBuffer = new StringBuilder();
         StringBuilder stderrBuffer = new StringBuilder();
@@ -184,7 +232,8 @@ public class DatabaseLogService {
         callbackRef.set(callback);
 
         try {
-            dockerClient.logContainerCmd(db.getContainerId())
+            DockerClient targetClient = containerRunning ? dockerStreamClient : dockerClient;
+            targetClient.logContainerCmd(db.getContainerId())
                     .withStdOut(true)
                     .withStdErr(true)
                     .withTail(safeTail)
@@ -293,6 +342,27 @@ public class DatabaseLogService {
         }
     }
 
+    private void sendHeartbeatSafely(
+            SseEmitter emitter,
+            Object sendLock,
+            AtomicBoolean closed,
+            Runnable cleanup
+    ) {
+        if (closed.get()) {
+            return;
+        }
+        synchronized (sendLock) {
+            if (closed.get()) {
+                return;
+            }
+            try {
+                emitter.send(SseEmitter.event().comment("ping"));
+            } catch (IOException | IllegalStateException e) {
+                cleanup.run();
+            }
+        }
+    }
+
     private void sendEventSafely(
             SseEmitter emitter,
             Object sendLock,
@@ -311,7 +381,6 @@ public class DatabaseLogService {
             try {
                 emitter.send(SseEmitter.event().name(eventName).data(payload));
             } catch (IOException | IllegalStateException e) {
-                // Client đã đóng tab hoặc chuyển trang -> ngắt luồng Docker ngay lập tức
                 cleanup.run();
             }
         }
