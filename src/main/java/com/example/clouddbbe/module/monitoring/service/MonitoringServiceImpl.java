@@ -17,13 +17,18 @@ import com.example.clouddbbe.module.user.entity.User;
 import com.example.clouddbbe.module.user.repository.UserRepository;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
+import com.github.dockerjava.api.command.ExecCreateCmdResponse;
+import com.github.dockerjava.api.command.InspectContainerResponse;
 import com.github.dockerjava.api.model.CpuStatsConfig;
+import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.MemoryStatsConfig;
 import com.github.dockerjava.api.model.Statistics;
+import com.github.dockerjava.api.model.StreamType;
 import com.sun.management.OperatingSystemMXBean;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
@@ -32,12 +37,15 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
@@ -50,8 +58,23 @@ public class MonitoringServiceImpl implements MonitoringService {
 
     private static final ZoneId VN_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
     private static final DateTimeFormatter LABEL_FMT = DateTimeFormatter.ofPattern("HH:mm");
-    private static final int MAX_HOST_POINTS = 288; // 24 giờ * 12 mẫu/giờ (mỗi 5 phút)
     private static final double BYTES_PER_GB = 1024.0 * 1024.0 * 1024.0;
+    private static final double KB_PER_GB = 1024.0 * 1024.0;
+
+    @Value("${app.monitoring.host-max-points:288}")
+    private int hostMaxPoints;
+
+    @Value("${app.monitoring.container-stale-minutes:30}")
+    private int containerStaleMinutes;
+
+    @Value("${app.monitoring.history-retention-days:7}")
+    private int historyRetentionDays;
+
+    @Value("${app.monitoring.docker-stats-timeout-seconds:8}")
+    private long dockerStatsTimeoutSeconds;
+
+    @Value("${app.monitoring.docker-storage-timeout-seconds:10}")
+    private long dockerStorageTimeoutSeconds;
 
     private final DatabaseRepository databaseRepository;
     private final UserRepository userRepository;
@@ -60,6 +83,7 @@ public class MonitoringServiceImpl implements MonitoringService {
 
     private final Deque<HostSample> hostHistory = new ConcurrentLinkedDeque<>();
     private final AtomicBoolean collectingContainers = new AtomicBoolean(false);
+    private final AtomicBoolean collectingStorage = new AtomicBoolean(false);
 
     private record HostSample(
             LocalDateTime timestamp,
@@ -83,6 +107,7 @@ public class MonitoringServiceImpl implements MonitoringService {
     ) {
         if (refreshMetrics) {
             collectAllContainerMetrics();
+            collectAllContainerStorage();
         }
 
         HostSample liveSample = readCurrentHostMetrics();
@@ -151,7 +176,7 @@ public class MonitoringServiceImpl implements MonitoringService {
         boolean needLiveSample = isRunning && (
                 refresh
                         || latest == null
-                        || latest.getCreatedAt().isBefore(now.minusMinutes(30))
+                        || latest.getCreatedAt().isBefore(now.minusMinutes(containerStaleMinutes))
         );
 
         if (needLiveSample) {
@@ -167,6 +192,15 @@ public class MonitoringServiceImpl implements MonitoringService {
                 }
             } catch (Exception e) {
                 log.warn("Không thể đọc stats container {} (dbId={}): {}", db.getContainerId(), db.getId(), e.getMessage());
+            }
+
+            // Khi bấm Làm mới hoặc DB chưa đo dung lượng lần nào, cập nhật luôn used_storage
+            if (refresh || db.getUsedStorage() == null || db.getUsedStorage() == 0f) {
+                Float measuredGb = measureContainerStorageGb(db.getContainerId());
+                if (measuredGb != null) {
+                    db.setUsedStorage(measuredGb);
+                    databaseRepository.save(db);
+                }
             }
         }
 
@@ -222,7 +256,7 @@ public class MonitoringServiceImpl implements MonitoringService {
                 round1(ramPercent),
                 ramUsedGb,
                 round2(storageLimitGb),
-                round2(storageUsedGb),
+                round4(storageUsedGb),
                 round1(storagePercent),
                 latest != null ? latest.getCreatedAt() : null,
                 history
@@ -233,7 +267,7 @@ public class MonitoringServiceImpl implements MonitoringService {
     public void recordHostMetricsSnapshot() {
         HostSample sample = readCurrentHostMetrics();
         hostHistory.addLast(sample);
-        while (hostHistory.size() > MAX_HOST_POINTS) {
+        while (hostHistory.size() > hostMaxPoints) {
             hostHistory.pollFirst();
         }
     }
@@ -277,9 +311,125 @@ public class MonitoringServiceImpl implements MonitoringService {
                 log.info("Đã lưu {} bản ghi resources_history", batch.size());
             }
 
-            resourcesHistoryRepository.deleteByCreatedAtBefore(now.minusDays(7));
+            resourcesHistoryRepository.deleteByCreatedAtBefore(now.minusDays(historyRetentionDays));
         } finally {
             collectingContainers.set(false);
+        }
+    }
+
+    @Override
+    @Transactional
+    public void collectAllContainerStorage() {
+        if (!collectingStorage.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            // Container STOPPED không phát sinh dữ liệu mới nên giữ nguyên used_storage gần nhất
+            List<Database> runningDbs = databaseRepository.findByStatusAndDeletedAtIsNull(DatabaseStatus.RUNNING);
+            if (runningDbs.isEmpty()) {
+                return;
+            }
+
+            List<Database> updatedDbs = new ArrayList<>();
+            for (Database db : runningDbs) {
+                if (db.getContainerId() == null || db.getContainerId().isBlank()) {
+                    continue;
+                }
+                Float measuredGb = measureContainerStorageGb(db.getContainerId());
+                if (measuredGb != null) {
+                    db.setUsedStorage(measuredGb);
+                    updatedDbs.add(db);
+                }
+            }
+
+            if (!updatedDbs.isEmpty()) {
+                databaseRepository.saveAll(updatedDbs);
+                log.info("Đã cập nhật dung lượng used_storage cho {} database", updatedDbs.size());
+            }
+        } finally {
+            collectingStorage.set(false);
+        }
+    }
+
+    // ==================== CONTAINER STORAGE (NAMED VOLUMES) ====================
+
+    private Float measureContainerStorageGb(String containerId) {
+        try {
+            InspectContainerResponse inspect = dockerClient.inspectContainerCmd(containerId).exec();
+            if (inspect.getMounts() == null || inspect.getMounts().isEmpty()) {
+                return null;
+            }
+
+            Set<String> mountPaths = new LinkedHashSet<>();
+            for (InspectContainerResponse.Mount mount : inspect.getMounts()) {
+                // Chỉ đo các Docker Named Volume chứa dữ liệu DB
+                if (mount.getName() != null && !mount.getName().isBlank()
+                        && mount.getDestination() != null
+                        && mount.getDestination().getPath() != null
+                        && !mount.getDestination().getPath().isBlank()) {
+                    mountPaths.add(mount.getDestination().getPath());
+                }
+            }
+
+            if (mountPaths.isEmpty()) {
+                return null;
+            }
+
+            long totalKb = 0L;
+            boolean measuredAny = false;
+            for (String path : mountPaths) {
+                Long kb = runDuKilobytes(containerId, path);
+                if (kb != null) {
+                    totalKb += kb;
+                    measuredAny = true;
+                }
+            }
+
+            if (!measuredAny) {
+                return null;
+            }
+            return (float) round4(totalKb / KB_PER_GB);
+        } catch (Exception e) {
+            log.warn("Không thể đo dung lượng container {}: {}", containerId, e.getMessage());
+            return null;
+        }
+    }
+
+    private Long runDuKilobytes(String containerId, String path) throws InterruptedException {
+        ExecCreateCmdResponse exec = dockerClient.execCreateCmd(containerId)
+                .withAttachStdout(true)
+                .withAttachStderr(false)
+                .withCmd("du", "-sk", path)
+                .exec();
+
+        StringBuilder stdout = new StringBuilder();
+        boolean completed = dockerClient.execStartCmd(exec.getId())
+                .exec(new ResultCallback.Adapter<Frame>() {
+                    @Override
+                    public void onNext(Frame frame) {
+                        if (frame.getStreamType() == StreamType.STDOUT && frame.getPayload() != null) {
+                            stdout.append(new String(frame.getPayload(), StandardCharsets.UTF_8));
+                        }
+                    }
+                })
+                .awaitCompletion(dockerStorageTimeoutSeconds, TimeUnit.SECONDS);
+
+        if (!completed) {
+            log.warn("Timeout khi chạy du -sk {} trên container {}", path, containerId);
+            return null;
+        }
+
+        // Kết quả dạng: "49152\t/var/lib/mysql"
+        String output = stdout.toString().trim();
+        if (output.isEmpty()) {
+            return null;
+        }
+        String firstToken = output.split("\\s+")[0];
+        try {
+            return Long.parseLong(firstToken);
+        } catch (NumberFormatException e) {
+            log.warn("Không parse được dung lượng từ output '{}' trên container {}", output, containerId);
+            return null;
         }
     }
 
@@ -320,7 +470,7 @@ public class MonitoringServiceImpl implements MonitoringService {
             hostHistory.pollLast();
         }
         hostHistory.addLast(sample);
-        while (hostHistory.size() > MAX_HOST_POINTS) {
+        while (hostHistory.size() > hostMaxPoints) {
             hostHistory.pollFirst();
         }
     }
@@ -413,7 +563,7 @@ public class MonitoringServiceImpl implements MonitoringService {
                     ramUsedMb,
                     round1(ramLimitMb),
                     round1(storagePercent),
-                    round2(usedStorageGb),
+                    round4(usedStorageGb),
                     round2(storageLimitGb)
             );
         }).toList();
@@ -441,7 +591,7 @@ public class MonitoringServiceImpl implements MonitoringService {
                     }
                 });
 
-        Statistics stats = future.get(8, TimeUnit.SECONDS);
+        Statistics stats = future.get(dockerStatsTimeoutSeconds, TimeUnit.SECONDS);
         if (stats == null) {
             return null;
         }
@@ -512,5 +662,9 @@ public class MonitoringServiceImpl implements MonitoringService {
 
     private double round2(double val) {
         return Math.round(val * 100.0) / 100.0;
+    }
+
+    private double round4(double val) {
+        return Math.round(val * 10000.0) / 10000.0;
     }
 }

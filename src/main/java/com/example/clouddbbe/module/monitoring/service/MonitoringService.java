@@ -16,11 +16,12 @@ public interface MonitoringService {
 
     void collectAllContainerMetrics();
 
+    void collectAllContainerStorage();
+
     DatabaseResourcesResponse getDatabaseResources(
             String currentUsername,
             Integer databaseId,
             int hours,
             boolean refresh
     );
-
 }
