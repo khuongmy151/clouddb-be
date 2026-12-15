@@ -1,15 +1,19 @@
 package com.example.clouddbbe.module.monitoring.service;
 
+import com.example.clouddbbe.core.exception.BusinessException;
 import com.example.clouddbbe.module.database.entity.Database;
 import com.example.clouddbbe.module.database.entity.DatabaseStatus;
 import com.example.clouddbbe.module.database.repository.AdminDatabaseProjection;
 import com.example.clouddbbe.module.database.repository.DatabaseRepository;
+import com.example.clouddbbe.module.monitoring.dto.DatabaseResourcesResponse;
 import com.example.clouddbbe.module.monitoring.dto.HostChartResponse;
 import com.example.clouddbbe.module.monitoring.dto.HostOverviewResponse;
 import com.example.clouddbbe.module.monitoring.dto.SystemMonitoringResponse;
 import com.example.clouddbbe.module.monitoring.dto.TopDatabaseResponse;
 import com.example.clouddbbe.module.monitoring.entity.ResourcesHistory;
 import com.example.clouddbbe.module.monitoring.repository.ResourcesHistoryRepository;
+import com.example.clouddbbe.module.user.entity.Role;
+import com.example.clouddbbe.module.user.entity.User;
 import com.example.clouddbbe.module.user.repository.UserRepository;
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
@@ -22,6 +26,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -105,6 +110,126 @@ public class MonitoringServiceImpl implements MonitoringService {
     }
 
     @Override
+    public DatabaseResourcesResponse getDatabaseResources(
+            String currentUsername,
+            Integer databaseId,
+            int hours,
+            boolean refresh
+    ) {
+        User user = userRepository.findByUsername(currentUsername)
+                .orElseThrow(() -> new BusinessException(
+                        "Không tìm thấy người dùng: " + currentUsername,
+                        HttpStatus.NOT_FOUND
+                ));
+
+        Database db = databaseRepository.findByIdAndDeletedAtIsNull(databaseId)
+                .orElseThrow(() -> new BusinessException(
+                        "Không tìm thấy database id=" + databaseId,
+                        HttpStatus.NOT_FOUND
+                ));
+
+        boolean isOwner = db.getIdUser().equals(user.getId());
+        boolean isAdmin = user.getRole() == Role.ADMIN;
+        if (!isOwner && !isAdmin) {
+            throw new BusinessException(
+                    "Bạn không có quyền xem tài nguyên database này",
+                    HttpStatus.FORBIDDEN
+            );
+        }
+
+        int safeHours = (hours == 6 || hours == 12 || hours == 24) ? hours : 24;
+        LocalDateTime now = LocalDateTime.now(VN_ZONE);
+
+        ResourcesHistory latest = resourcesHistoryRepository
+                .findTopByIdDBOrderByCreatedAtDesc(db.getId())
+                .orElse(null);
+
+        boolean isRunning = db.getStatus() == DatabaseStatus.RUNNING
+                && db.getContainerId() != null
+                && !db.getContainerId().isBlank();
+
+        boolean needLiveSample = isRunning && (
+                refresh
+                        || latest == null
+                        || latest.getCreatedAt().isBefore(now.minusMinutes(30))
+        );
+
+        if (needLiveSample) {
+            try {
+                ContainerUsage usage = fetchContainerStats(db);
+                if (usage != null) {
+                    latest = resourcesHistoryRepository.save(ResourcesHistory.builder()
+                            .idDB(db.getId())
+                            .cpuUsage(usage.cpuPercent())
+                            .ramUsage(usage.ramPercent())
+                            .createdAt(now)
+                            .build());
+                }
+            } catch (Exception e) {
+                log.warn("Không thể đọc stats container {} (dbId={}): {}", db.getContainerId(), db.getId(), e.getMessage());
+            }
+        }
+
+        double cpuLimitCores = db.getCpu() != null ? db.getCpu() : 0.0;
+        double ramLimitGb = db.getRam() != null ? db.getRam() : 0.0;
+        double storageLimitGb = db.getStorage() != null ? db.getStorage() : 0.0;
+        double storageUsedGb = db.getUsedStorage() != null ? db.getUsedStorage() : 0.0;
+
+        double cpuPercent = (isRunning && latest != null) ? clampPercent(latest.getCpuUsage()) : 0.0;
+        double ramPercent = (isRunning && latest != null) ? clampPercent(latest.getRamUsage()) : 0.0;
+        double storagePercent = storageLimitGb > 0
+                ? clampPercent((storageUsedGb / storageLimitGb) * 100.0)
+                : 0.0;
+
+        double cpuUsedCores = round2((cpuPercent / 100.0) * cpuLimitCores);
+        double ramUsedGb = round2((ramPercent / 100.0) * ramLimitGb);
+
+        LocalDateTime cutoff = now.minusHours(safeHours);
+        List<ResourcesHistory> rows = resourcesHistoryRepository
+                .findByIdDBAndCreatedAtAfterOrderByCreatedAtAsc(db.getId(), cutoff);
+
+        int step = Math.max(1, (int) Math.ceil(rows.size() / 16.0));
+        List<DatabaseResourcesResponse.ResourceHistoryPoint> history = new ArrayList<>();
+        for (int i = 0; i < rows.size(); i += step) {
+            ResourcesHistory r = rows.get(i);
+            history.add(new DatabaseResourcesResponse.ResourceHistoryPoint(
+                    r.getCreatedAt().format(LABEL_FMT),
+                    r.getCreatedAt(),
+                    round1(clampPercent(r.getCpuUsage())),
+                    round1(clampPercent(r.getRamUsage()))
+            ));
+        }
+
+        if (!rows.isEmpty()) {
+            ResourcesHistory lastRow = rows.get(rows.size() - 1);
+            if (history.isEmpty() || !history.get(history.size() - 1).timestamp().equals(lastRow.getCreatedAt())) {
+                history.add(new DatabaseResourcesResponse.ResourceHistoryPoint(
+                        lastRow.getCreatedAt().format(LABEL_FMT),
+                        lastRow.getCreatedAt(),
+                        round1(clampPercent(lastRow.getCpuUsage())),
+                        round1(clampPercent(lastRow.getRamUsage()))
+                ));
+            }
+        }
+
+        return new DatabaseResourcesResponse(
+                db.getId(),
+                db.getStatus().name(),
+                round2(cpuLimitCores),
+                round1(cpuPercent),
+                cpuUsedCores,
+                round2(ramLimitGb),
+                round1(ramPercent),
+                ramUsedGb,
+                round2(storageLimitGb),
+                round2(storageUsedGb),
+                round1(storagePercent),
+                latest != null ? latest.getCreatedAt() : null,
+                history
+        );
+    }
+
+    @Override
     public void recordHostMetricsSnapshot() {
         HostSample sample = readCurrentHostMetrics();
         hostHistory.addLast(sample);
@@ -152,7 +277,6 @@ public class MonitoringServiceImpl implements MonitoringService {
                 log.info("Đã lưu {} bản ghi resources_history", batch.size());
             }
 
-            // Dọn bản ghi quá 7 ngày để giữ bảng resources_history gọn nhẹ
             resourcesHistoryRepository.deleteByCreatedAtBefore(now.minusDays(7));
         } finally {
             collectingContainers.set(false);
@@ -213,7 +337,6 @@ public class MonitoringServiceImpl implements MonitoringService {
             filtered = List.of(liveSample);
         }
 
-        // Giữ tối đa ~12 mốc hiển thị gọn trên trục X cho khung 6 giờ và 24 giờ
         int step = Math.max(1, (int) Math.ceil(filtered.size() / 12.0));
         List<String> labels = new ArrayList<>();
         List<Double> cpu = new ArrayList<>();
@@ -226,7 +349,6 @@ public class MonitoringServiceImpl implements MonitoringService {
             ram.add(point.ramPercent());
         }
 
-        // Đảm bảo điểm mới nhất luôn nằm ở cuối biểu đồ
         HostSample latest = filtered.get(filtered.size() - 1);
         String latestLabel = latest.timestamp().format(LABEL_FMT);
         if (labels.isEmpty() || !labels.get(labels.size() - 1).equals(latestLabel)) {

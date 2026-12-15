@@ -1,5 +1,6 @@
 package com.example.clouddbbe.module.monitoring.service;
 
+import com.example.clouddbbe.module.monitoring.dto.DatabaseResourcesResponse;
 import com.example.clouddbbe.module.monitoring.dto.SystemMonitoringResponse;
 
 public interface MonitoringService {
@@ -14,4 +15,12 @@ public interface MonitoringService {
     void recordHostMetricsSnapshot();
 
     void collectAllContainerMetrics();
+
+    DatabaseResourcesResponse getDatabaseResources(
+            String currentUsername,
+            Integer databaseId,
+            int hours,
+            boolean refresh
+    );
+
 }

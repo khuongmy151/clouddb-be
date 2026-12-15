@@ -8,6 +8,8 @@ import com.example.clouddbbe.module.database.dto.DatabaseResponse;
 import com.example.clouddbbe.module.database.entity.DatabaseStatus;
 import com.example.clouddbbe.module.database.service.DatabaseLogService;
 import com.example.clouddbbe.module.database.service.DatabaseService;
+import com.example.clouddbbe.module.monitoring.dto.DatabaseResourcesResponse;
+import com.example.clouddbbe.module.monitoring.service.MonitoringService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ContentDisposition;
@@ -30,6 +32,7 @@ public class DatabaseController {
 
     private final DatabaseService databaseService;
     private final DatabaseLogService databaseLogService;
+    private final MonitoringService monitoringService;
 
     // 1. Dựng (khởi tạo) database - trả về 202 ACCEPTED
     @PostMapping
@@ -75,6 +78,19 @@ public class DatabaseController {
             @PathVariable Integer id
     ) {
         return ResponseEntity.ok(databaseService.getDatabaseDetail(authentication.getName(), id));
+    }
+
+    // 5b. Xem chỉ số và lịch sử sử dụng tài nguyên của database
+    @GetMapping("/{id}/resources")
+    public ResponseEntity<DatabaseResourcesResponse> getDatabaseResources(
+            Authentication authentication,
+            @PathVariable Integer id,
+            @RequestParam(defaultValue = "24") int hours,
+            @RequestParam(defaultValue = "false") boolean refresh
+    ) {
+        return ResponseEntity.ok(
+                monitoringService.getDatabaseResources(authentication.getName(), id, hours, refresh)
+        );
     }
 
     // 6. Danh sách database của user hiện tại
