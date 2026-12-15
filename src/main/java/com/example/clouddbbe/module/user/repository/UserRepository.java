@@ -49,4 +49,6 @@ public interface UserRepository extends JpaRepository<User,Integer> {
 
     @Query("SELECT u.id FROM User u WHERE u.username = :username")
     Integer findIdByUsername(String username);
+
+    long countByDeletedAtIsNull();
 }

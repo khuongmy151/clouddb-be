@@ -134,4 +134,6 @@ public interface DatabaseRepository extends JpaRepository<Database, Integer> {
     List<Database> findByIdTypeDBAndStatusAndDeletedAtIsNull(Integer idTypeDB, DatabaseStatus status);
 
     List<Database> findByIdTypeDBAndDeletedAtIsNull(Integer idTypeDB);
+
+    List<Database> findByStatusAndDeletedAtIsNull(DatabaseStatus status);
 }
