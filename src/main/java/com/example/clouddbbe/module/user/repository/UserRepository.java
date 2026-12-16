@@ -51,4 +51,8 @@ public interface UserRepository extends JpaRepository<User,Integer> {
     Integer findIdByUsername(String username);
 
     long countByDeletedAtIsNull();
+
+    @Query("SELECT u FROM User u WHERE LOWER(u.email) = LOWER(:email) AND u.deletedAt IS NULL")
+    Optional<User> findByEmail(@Param("email") String email);
+
 }
