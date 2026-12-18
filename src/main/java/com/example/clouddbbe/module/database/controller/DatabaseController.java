@@ -5,6 +5,8 @@ import com.example.clouddbbe.module.database.dto.AdminDatabaseResponse;
 import com.example.clouddbbe.module.database.dto.AdminDatabaseSummaryResponse;
 import com.example.clouddbbe.module.database.dto.CreateDatabaseRequest;
 import com.example.clouddbbe.module.database.dto.DatabaseResponse;
+import com.example.clouddbbe.module.database.dto.DeleteDatabaseOtpResponse;
+import com.example.clouddbbe.module.database.dto.DeleteDatabaseRequest;
 import com.example.clouddbbe.module.database.entity.DatabaseStatus;
 import com.example.clouddbbe.module.database.service.DatabaseLogService;
 import com.example.clouddbbe.module.database.service.DatabaseService;
@@ -99,13 +101,24 @@ public class DatabaseController {
         return ResponseEntity.ok(databaseService.getMyDatabases(authentication.getName()));
     }
 
-    // 6b. Xóa database (gỡ Docker container, Named Volume và xóa mềm bản ghi)
-    @DeleteMapping("/{id}")
-    public ResponseEntity<Void> deleteDatabase(
+    // 6a. Yêu cầu gửi mã OTP xác nhận xóa database
+    @PostMapping("/{id}/delete-otp")
+    public ResponseEntity<DeleteDatabaseOtpResponse> requestDeleteOtp(
             Authentication authentication,
             @PathVariable Integer id
     ) {
-        databaseService.deleteDatabase(authentication.getName(), id);
+        return ResponseEntity.ok(databaseService.requestDeleteOtp(authentication.getName(), id));
+    }
+
+    // 6b. Xóa database (xác thực OTP nếu không phải FAILED, gỡ container, Named Volume và xóa mềm)
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> deleteDatabase(
+            Authentication authentication,
+            @PathVariable Integer id,
+            @RequestBody(required = false) DeleteDatabaseRequest request
+    ) {
+        String otp = request != null ? request.otp() : null;
+        databaseService.deleteDatabase(authentication.getName(), id, otp);
         return ResponseEntity.noContent().build();
     }
 

@@ -9,6 +9,7 @@ import com.example.clouddbbe.module.database.dto.AdminDatabaseResponse;
 import com.example.clouddbbe.module.database.dto.AdminDatabaseSummaryResponse;
 import com.example.clouddbbe.module.database.dto.CreateDatabaseRequest;
 import com.example.clouddbbe.module.database.dto.DatabaseResponse;
+import com.example.clouddbbe.module.database.dto.DeleteDatabaseOtpResponse;
 import com.example.clouddbbe.module.database.entity.Database;
 import com.example.clouddbbe.module.database.entity.DatabaseStatus;
 import com.example.clouddbbe.module.database.repository.AdminDatabaseProjection;
@@ -20,6 +21,7 @@ import com.example.clouddbbe.module.dbconfig.entity.Version;
 import com.example.clouddbbe.module.dbconfig.repository.OptionDatabaseRepository;
 import com.example.clouddbbe.module.dbconfig.repository.TypeDatabaseRepository;
 import com.example.clouddbbe.module.dbconfig.repository.VersionRepository;
+import com.example.clouddbbe.module.mail.service.MailService;
 import com.example.clouddbbe.module.user.entity.Role;
 import com.example.clouddbbe.module.user.entity.User;
 import com.example.clouddbbe.module.user.repository.UserRepository;
@@ -38,6 +40,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @Slf4j
@@ -53,6 +56,8 @@ public class DatabaseServiceImpl implements DatabaseService {
 
     private final PortAllocatorService portAllocatorService;
     private final ActivityLogService activityLogService;
+    private final DatabaseDeleteOtpStore databaseDeleteOtpStore;
+    private final MailService mailService;
     private final CryptoUtil cryptoUtil;
     private final DockerClient dockerClient;
     private final List<DatabaseProvisioner> provisioners;
@@ -225,8 +230,7 @@ public class DatabaseServiceImpl implements DatabaseService {
     }
 
     @Override
-    @Transactional
-    public void deleteDatabase(String currentUsername, Integer databaseId) {
+    public DeleteDatabaseOtpResponse requestDeleteOtp(String currentUsername, Integer databaseId) {
         User user = getActiveUser(currentUsername);
         Database db = getAuthorizedDatabase(user, databaseId);
 
@@ -235,6 +239,79 @@ public class DatabaseServiceImpl implements DatabaseService {
                     "Database đang trong quá trình khởi tạo, vui lòng chờ hoàn tất trước khi xóa",
                     HttpStatus.CONFLICT
             );
+        }
+
+        if (db.getStatus() == DatabaseStatus.FAILED) {
+            return new DeleteDatabaseOtpResponse(
+                    false,
+                    maskEmail(user.getEmail()),
+                    0,
+                    0L,
+                    "Database ở trạng thái FAILED, không cần xác nhận OTP để dọn dẹp."
+            );
+        }
+
+        if (user.getEmail() == null || user.getEmail().isBlank()) {
+            throw new BusinessException(
+                    "Tài khoản chưa có email để nhận mã OTP xác nhận xóa database",
+                    HttpStatus.BAD_REQUEST
+            );
+        }
+
+        databaseDeleteOtpStore.checkResendCooldown(user.getId(), db.getId());
+        String otp = databaseDeleteOtpStore.generateAndSave(user.getId(), db.getId());
+
+        String displayName = (user.getFullname() != null && !user.getFullname().isBlank())
+                ? user.getFullname()
+                : user.getUsername();
+
+        String engineInfo = typeDatabaseRepository.findById(db.getIdTypeDB())
+                .map(t -> t.getName() + " " + db.getVersion())
+                .orElse(db.getVersion());
+
+        mailService.sendHtmlMail(
+                user.getEmail(),
+                "[CloudDB] Mã OTP xác nhận xóa database " + db.getName(),
+                "delete-database-otp",
+                Map.of(
+                        "displayName", displayName,
+                        "databaseName", db.getName(),
+                        "engineInfo", engineInfo,
+                        "otpCode", otp,
+                        "expirationMinutes", databaseDeleteOtpStore.getExpirationMinutes()
+                )
+        );
+
+        return new DeleteDatabaseOtpResponse(
+                true,
+                maskEmail(user.getEmail()),
+                databaseDeleteOtpStore.getExpirationMinutes(),
+                databaseDeleteOtpStore.getResendCooldownSeconds(),
+                "Đã gửi mã OTP xác nhận tới email của bạn."
+        );
+    }
+
+    @Override
+    @Transactional
+    public void deleteDatabase(String currentUsername, Integer databaseId) {
+        deleteDatabase(currentUsername, databaseId, null);
+    }
+
+    @Override
+    @Transactional
+    public void deleteDatabase(String currentUsername, Integer databaseId, String otp) {
+        User user = getActiveUser(currentUsername);
+        Database db = getAuthorizedDatabase(user, databaseId);
+
+        if (db.getStatus() == DatabaseStatus.CREATING) {
+            throw new BusinessException(
+                    "Database đang trong quá trình khởi tạo, vui lòng chờ hoàn tất trước khi xóa",
+                    HttpStatus.CONFLICT
+            );
+        }
+
+        if (db.getStatus() != DatabaseStatus.FAILED) {
+            databaseDeleteOtpStore.verifyAndConsume(user.getId(), db.getId(), otp);
         }
 
         // Gỡ Docker container và Named Volume (bỏ qua nếu DB ở trạng thái FAILED và đã rollback)
@@ -348,6 +425,16 @@ public class DatabaseServiceImpl implements DatabaseService {
         if (db.getStatus() == DatabaseStatus.FAILED || db.getContainerId() == null) {
             throw new BusinessException("Database khởi tạo lỗi hoặc không có container hợp lệ", HttpStatus.BAD_REQUEST);
         }
+    }
+
+    private String maskEmail(String email) {
+        if (email == null || !email.contains("@")) {
+            return "";
+        }
+        String[] parts = email.split("@", 2);
+        String local = parts[0];
+        String prefix = local.length() <= 2 ? local.substring(0, 1) : local.substring(0, 2);
+        return prefix + "***@" + parts[1];
     }
 
     private void removeContainerAndVolumes(String containerId) {

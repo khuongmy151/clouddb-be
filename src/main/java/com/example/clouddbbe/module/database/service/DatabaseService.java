@@ -1,10 +1,7 @@
 package com.example.clouddbbe.module.database.service;
 
-import com.example.clouddbbe.module.database.dto.CreateDatabaseRequest;
-import com.example.clouddbbe.module.database.dto.DatabaseResponse;
+import com.example.clouddbbe.module.database.dto.*;
 import com.example.clouddbbe.core.response.PaginationResponse;
-import com.example.clouddbbe.module.database.dto.AdminDatabaseResponse;
-import com.example.clouddbbe.module.database.dto.AdminDatabaseSummaryResponse;
 import com.example.clouddbbe.module.database.entity.DatabaseStatus;
 
 import java.util.List;
@@ -34,6 +31,9 @@ public interface DatabaseService {
     );
 
     AdminDatabaseSummaryResponse getAdminDatabaseSummary();
+
+    DeleteDatabaseOtpResponse requestDeleteOtp(String currentUsername, Integer databaseId);
+    void deleteDatabase(String currentUsername, Integer databaseId, String otp);
 
     void deleteDatabase(String currentUsername, Integer databaseId);
 }
